@@ -41,6 +41,13 @@ WAVEFORMS = ["sine", "cosine", "square", "sawtooth", "noise"]
 DEFAULT_WAVEFORM = "sine"
 
 
+# Folder for profile files: the quick slots quickslot0.json - quickslot9.json
+# (number keys load, Alt + number saves) and where the Load / Save dialogs
+# start. Relative to the folder the program is run from (for the .exe, the
+# folder the .exe is in); an absolute path also works. Created when needed.
+PROFILE_FOLDER = "profiles"
+
+
 # Colours for the mixing-desk look, as "#rrggbb" hex values.
 BG = "#1e1f22"           # window background
 PANEL = "#2a2c30"        # background behind each fader

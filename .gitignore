@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Simple DMX profiles (quick slots and saved profiles)
+profiles/

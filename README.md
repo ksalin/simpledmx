@@ -16,10 +16,8 @@ Implemented:
 - Can adjust each channels values 0-255 with sliders in real time
 - Channels are labeled
 - Per-channel waveform animation (sine, cosine, square, sawtooth, noise) between a chosen range at a chosen speed
-
-TODO:
-- Quick save/load profile slots
-- Status message on the lower part of the window could be dynamic about what was last done
+- Profiles: save and load the settings of all channels, with ten quick slots on the number keys
+- Status line at the bottom of the window tells what was last done
 
 Tested only on Windows 11, not yet on Linux.
 
@@ -40,6 +38,8 @@ Modify the config.py file to set labels for channels, which also tells the amoun
 
 `ANIMATION_INTERVAL_MS` in config.py sets how often animated channels are updated (default 50 ms = 20 times a second, to avoid flooding the DMX bus and the window). Waveforms faster than half that rate (10 Hz by default) will alias.
 
+`PROFILE_FOLDER` in config.py sets where profile files are kept (default `profiles`, next to the program).
+
 ## Fader controls
     drag the fader cap, or click anywhere on the track to jump there
     mouse wheel           fine adjust by 1 (hold Shift for steps of 10)
@@ -54,3 +54,16 @@ Each channel has, to the right of its fader:
     Play / Stop   starts or stops animating the channel
 
 All channels start stopped. While a channel plays, its fader follows the waveform and cannot be dragged; when stopped it stays where it was and is manually adjustable again. Settings can be changed while playing. An invalid entry turns red and the last valid value stays in use.
+
+## Profiles
+A profile holds the settings of every channel: fader value, From, To, Hz, waveform, and whether it is playing.
+
+    1-9, 0         load quick slot 1-9, 0 (file profiles/quickslot1.json ... quickslot0.json)
+    Alt + 1-9, 0   save to that quick slot, replacing what was there
+    Load... / Save...  buttons at the bottom right; pick or type any file name
+
+The keypad's number keys work too. While a From / To / Hz box has the cursor, number keys type into the box instead; press Enter or Esc, or click outside the box, to use them for quick slots again.
+
+The status line tells whether a profile was saved or loaded, or why not (for example the quick slot is still empty). A file with an error is not loaded at all. Loading starts the playing channels' waveforms from the beginning, together. If a box shows a red, invalid entry, the last valid value (the one in use) is what gets saved.
+
+Profiles are JSON text files, so they can also be edited by hand. Each channel entry says which channel it is for; channels missing from a file keep their current settings when it is loaded.

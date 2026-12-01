@@ -4,6 +4,7 @@ Simple DMX
 (C) 2026 Kati Salin under GNU GPL v2 license. ChatGPT and Claude Code used to assist in and to speed up the coding process.
 """
 
+import json
 import math
 import random
 import signal
@@ -11,19 +12,34 @@ import time
 import tkinter as tk
 import sys
 from pathlib import Path
+from tkinter import filedialog
+import usb.core  # pyusb, installed with udmx-pyusb
 from pyudmx import pyudmx # The library used for uDMX communication, install via requirements.txt
 
 from config import *  # all settings: channel names, colours, ...
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys._MEIPASS)
+    # Bundled files are unpacked to a temporary folder that is deleted when
+    # the program exits, so files the user keeps go next to the .exe instead.
+    USER_DIR = Path(sys.executable).resolve().parent
 else:
     APP_DIR = Path.cwd() #Path(__file__).resolve().parent
+    USER_DIR = APP_DIR
 
 CHANNEL_COUNT = len(CHANNEL_NAMES) # Number of channels comes from configuration - each channel must be labeled with a name
 DMX_MAX = 255 # Value per channel is between 0 and 255, 8 bits
 PNG_ICON = APP_DIR / "simpledmx_icon.png"
-        
+
+# Profiles: the settings of every channel saved to a JSON file.
+PROFILE_DIR = USER_DIR / PROFILE_FOLDER  # quick slots; where the dialogs start
+PROFILE_SUFFIX = ".json"
+PROFILE_FILETYPES = [("Simple DMX profiles", "*" + PROFILE_SUFFIX),
+                     ("All files", "*.*")]
+PROFILE_FORMAT = "simpledmx-profile"  # marks a JSON file as one of ours
+PROFILE_VERSION = 1
+QUICK_SLOTS = "1234567890"  # number keys; slot N is the file quickslotN.json
+
 class Fader(tk.Canvas):
     """A horizontal fader drawn to look like a mixing console slider."""
 
@@ -175,6 +191,12 @@ def waveform_level(waveform, phase, noise_level):
     return 0.0
 
 
+def format_hz(hz):
+    """Hz as shown in its text box: three decimals, more only if needed."""
+    text = f"{hz:.3f}"
+    return text if float(text) == hz else repr(hz)
+
+
 class ChannelAnimation:
     """The from / to / Hz / waveform / play controls of one channel."""
 
@@ -192,7 +214,7 @@ class ChannelAnimation:
 
         self.low_var = tk.StringVar(value=str(self.low))
         self.high_var = tk.StringVar(value=str(self.high))
-        self.hz_var = tk.StringVar(value=f"{self.hz:.3f}")
+        self.hz_var = tk.StringVar(value=format_hz(self.hz))
         self.wave_var = tk.StringVar(value=DEFAULT_WAVEFORM)
 
         self.low_entry = self._entry(master, self.low_var, 4, row, 3)
@@ -254,14 +276,19 @@ class ChannelAnimation:
     # --- play / stop ----------------------------------------------------
 
     def toggle(self):
-        self.playing = not self.playing
-        if self.playing:
+        self.set_playing(not self.playing)
+
+    def set_playing(self, playing):
+        """Start or stop animating. Starting, also when already playing,
+        begins the waveform from the start of its cycle."""
+        self.playing = playing
+        if playing:
             self.phase = 0.0
             self.noise_level = random.random()
-        self.fader.set_locked(self.playing)
+        self.fader.set_locked(playing)
         self.play_button.configure(
-            text="■" if self.playing else "▶",
-            bg=PLAYING if self.playing else BUTTON_BG)
+            text="■" if playing else "▶",
+            bg=PLAYING if playing else BUTTON_BG)
 
     def advance(self, seconds):
         """Step the waveform forward and move the fader. Returns True if
@@ -278,9 +305,138 @@ class ChannelAnimation:
             return True
         return False
 
+    # --- profiles -------------------------------------------------------
+
+    def settings(self):
+        """The settings in use, for saving in a profile. If a text box holds
+        an invalid entry, the last valid value (the one in use) is saved."""
+        return {"playing": self.playing, "waveform": self.wave_var.get(),
+                "from": self.low, "to": self.high, "hz": self.hz}
+
+    def apply(self, settings):
+        """Take the settings from a loaded profile. A playing channel starts
+        its waveform from the beginning."""
+        self.wave_var.set(settings["waveform"])
+        # The traces on these parse the text into self.low, self.high, self.hz.
+        self.low_var.set(str(settings["from"]))
+        self.high_var.set(str(settings["to"]))
+        self.hz_var.set(format_hz(settings["hz"]))
+        self.set_playing(settings["playing"])
+
+
+# --- profile files ---------------------------------------------------------
+#
+# A profile is a JSON file like this, one entry per channel:
+#
+#   {
+#     "format": "simpledmx-profile",
+#     "version": 1,
+#     "channels": [
+#       {"channel": 1, "name": "Bee Angle or Speed", "value": 0,
+#        "playing": false, "waveform": "sine", "from": 0, "to": 255, "hz": 1.0},
+#       ...
+#     ]
+#   }
+#
+# "channel" says which DMX channel an entry is for; "name" is only there to
+# make the file easier to read. Missing settings get the defaults below.
+
+PROFILE_DEFAULTS = {"value": 0, "playing": False, "waveform": DEFAULT_WAVEFORM,
+                    "from": 0, "to": DMX_MAX, "hz": 1.0}
+
+
+class ProfileError(Exception):
+    """A profile file whose contents cannot be used; the message says why."""
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_channel(entry):
+    """Validate one channel entry of a profile. Returns (channel number,
+    settings with defaults filled in), or raises ProfileError."""
+    if not isinstance(entry, dict):
+        raise ProfileError("a channel entry is not a JSON object")
+    number = entry.get("channel")
+    if not _is_int(number) or number < 1:
+        raise ProfileError(f'invalid "channel" number {number!r}')
+
+    settings = {key: entry.get(key, default)
+                for key, default in PROFILE_DEFAULTS.items()}
+    for key in ("value", "from", "to"):
+        if not _is_int(settings[key]) or not 0 <= settings[key] <= DMX_MAX:
+            raise ProfileError(
+                f'channel {number}: "{key}" must be a whole number 0-{DMX_MAX}')
+    hz = settings["hz"]
+    if (isinstance(hz, bool) or not isinstance(hz, (int, float))
+            or not math.isfinite(hz) or hz < 0):
+        raise ProfileError(f'channel {number}: "hz" must be a number 0 or above')
+    settings["hz"] = float(hz)
+    if settings["waveform"] not in WAVEFORMS:
+        raise ProfileError(
+            f'channel {number}: unknown waveform {settings["waveform"]!r}')
+    if not isinstance(settings["playing"], bool):
+        raise ProfileError(f'channel {number}: "playing" must be true or false')
+    return number, settings
+
+
+def read_profile(path):
+    """Read and validate a profile file. Returns ({channel number: settings},
+    [channel numbers in the file beyond CHANNEL_COUNT, which are ignored]).
+    Raises OSError if the file cannot be read (FileNotFoundError if it does
+    not exist) and ProfileError if it is not a valid profile. Nothing is
+    returned unless the whole file is valid."""
+    try:
+        # utf-8-sig also accepts the byte order mark some editors add.
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except UnicodeDecodeError:
+        raise ProfileError("not a text file") from None
+    except json.JSONDecodeError as exc:
+        raise ProfileError(f"not valid JSON ({exc.msg}, line {exc.lineno})") from None
+
+    if not isinstance(data, dict) or data.get("format") != PROFILE_FORMAT:
+        raise ProfileError("not a Simple DMX profile")
+    if data.get("version") != PROFILE_VERSION:
+        raise ProfileError(f"unsupported profile version {data.get('version')!r}")
+    entries = data.get("channels")
+    if not isinstance(entries, list):
+        raise ProfileError('no "channels" list')
+
+    channels = {}
+    ignored = []
+    for entry in entries:
+        number, settings = _check_channel(entry)
+        if number in channels or number in ignored:
+            raise ProfileError(f"channel {number} is in the file twice")
+        if number > CHANNEL_COUNT:
+            ignored.append(number)
+        else:
+            channels[number] = settings
+    return channels, ignored
+
+
+def write_profile(path, channels):
+    """Write a list of channel entries to a profile file, creating its folder
+    if needed. Raises OSError if the file cannot be written."""
+    data = {"format": PROFILE_FORMAT, "version": PROFILE_VERSION,
+            "channels": channels}
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _reason(exc):
+    """Short explanation of a file error for the status line."""
+    return (exc.strerror if isinstance(exc, OSError) and exc.strerror
+            else str(exc))
+
 
 class DmxWindow:
-    def __init__(self, root, device):
+    def __init__(self, root, device, problem=None):
+        """device is an opened uDMX device, or None when no connection could
+        be made (problem then says why); the window then works normally but
+        nothing is sent."""
         self.root = root
         self.device = device
         self._send_error_shown = False
@@ -341,9 +497,45 @@ class DmxWindow:
                 on_value=lambda value, ch=channel: self._show_value(ch, value),
             ))
 
-        self.status = tk.Label(root, text="Connected to uDMX.", bg=BG,
-                               fg=TEXT_DIM, anchor="w", padx=16)
-        self.status.pack(fill="x", pady=(0, 8))
+        # Bottom bar: status line on the left, profile buttons on the right.
+        # Packed before the channel frame so a short window clips the faders,
+        # not the bar.
+        bar = tk.Frame(root, bg=BG, padx=16)
+        bar.pack(side="bottom", fill="x", pady=(0, 8), before=frame)
+        for text, command in (("Save…", self.save_dialog),
+                              ("Load…", self.load_dialog)):
+            tk.Button(bar, text=text, command=command, width=7,
+                      bg=BUTTON_BG, fg=TEXT, activebackground=BUTTON_ACTIVE,
+                      activeforeground=TEXT, relief="flat", bd=0,
+                      font=("Segoe UI", 9)).pack(side="right", padx=(6, 0))
+        tk.Label(bar, text="Quick slots: 0-9 load, Alt+0-9 save", bg=BG,
+                 fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side="right",
+                                                         padx=(12, 6))
+
+        # Status line; update it with set_status().
+        self.status = tk.Label(bar, text="", bg=BG, fg=TEXT_DIM, anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
+        if device is not None:
+            self.set_status(
+                f"Connected to uDMX. Controlling DMX channels 1-{CHANNEL_COUNT}.")
+        else:
+            self.set_status(f"Not connected: {problem or 'could not open the uDMX interface'}. "
+                            "Running without DMX output; faders and animations "
+                            "work as usual.", error=True)
+
+        # Number keys load quick slots, Alt + number saves them (top row and
+        # keypad). While a From / To / Hz box has the cursor, plain digits
+        # type into it instead; Enter, Esc or a click elsewhere leaves the box.
+        self._last_dir = None  # folder last used in a Load / Save dialog
+        for slot in QUICK_SLOTS:
+            for key in (slot, f"KP_{slot}"):
+                root.bind(f"<Key-{key}>",
+                          lambda e, s=slot: self._on_quick_load(e, s))
+                root.bind(f"<Alt-Key-{key}>",
+                          lambda e, s=slot: self._on_quick_save(e, s))
+        for key in ("<Return>", "<KP_Enter>", "<Escape>"):
+            root.bind(key, self._on_entry_done)
+        root.bind("<Button-1>", self._on_click)
 
         root.protocol("WM_DELETE_WINDOW", root.destroy)
 
@@ -380,11 +572,129 @@ class DmxWindow:
         self._show_value(channel, value)
         self._send(lambda: self.device.send_single_value(channel, value))
 
+    def set_status(self, text, error=False):
+        """Show a message in the status line at the bottom of the window. The
+        time in front shows that a repeated action did happen again."""
+        self.status.configure(text=f"{time.strftime('%H:%M:%S')}  {text}",
+                              fg=ERROR_TEXT if error else TEXT_DIM)
+
+    # --- keyboard focus -------------------------------------------------
+
+    def _on_entry_done(self, event):
+        """Enter or Esc in a text box: leave it, so the number keys pick
+        quick slots again."""
+        if isinstance(event.widget, tk.Entry):
+            self.root.focus_set()
+
+    def _on_click(self, event):
+        """A click outside the text boxes takes the cursor out of them."""
+        if not isinstance(event.widget, tk.Entry):
+            self.root.focus_set()
+
+    # --- profiles -------------------------------------------------------
+
+    @staticmethod
+    def _quick_slot_path(slot):
+        return PROFILE_DIR / f"quickslot{slot}{PROFILE_SUFFIX}"
+
+    def _on_quick_load(self, event, slot):
+        if isinstance(event.widget, tk.Entry):
+            return None  # the digit was typed into a From / To / Hz box
+        self.load_profile(self._quick_slot_path(slot), f"quick slot {slot}")
+        return "break"
+
+    def _on_quick_save(self, _event, slot):
+        self.save_profile(self._quick_slot_path(slot), f"quick slot {slot}")
+        return "break"  # skip Tk's Alt+key menu handling
+
+    def _dialog_dir(self):
+        """Folder a Load / Save dialog opens in."""
+        if self._last_dir is not None and self._last_dir.is_dir():
+            return self._last_dir
+        try:
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            return PROFILE_DIR
+        except OSError:
+            return USER_DIR
+
+    def load_dialog(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Load profile",
+            initialdir=self._dialog_dir(), filetypes=PROFILE_FILETYPES)
+        if path:  # empty when cancelled
+            path = Path(path)
+            self._last_dir = path.parent
+            self.load_profile(path, "profile")
+
+    def save_dialog(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Save profile",
+            initialdir=self._dialog_dir(), filetypes=PROFILE_FILETYPES,
+            defaultextension=PROFILE_SUFFIX)
+        if path:  # empty when cancelled
+            path = Path(path)
+            self._last_dir = path.parent
+            self.save_profile(path, "profile")
+
+    def save_profile(self, path, label):
+        """Save every channel's settings to path and report the outcome in
+        the status line. label names the target, e.g. "quick slot 3"."""
+        channels = [
+            {"channel": index + 1, "name": name, "value": fader.value,
+             **animation.settings()}
+            for index, (name, fader, animation) in enumerate(
+                zip(CHANNEL_NAMES, self.faders, self.animations))]
+        try:
+            write_profile(path, channels)
+        except OSError as exc:
+            self.set_status(f"Could not save {label} to {path}: "
+                            f"{_reason(exc)}.", error=True)
+            return
+        self.set_status(f"Saved {label} to {path}.")
+
+    def load_profile(self, path, label):
+        """Load channel settings from path and report the outcome in the
+        status line. An invalid file changes nothing."""
+        try:
+            channels, ignored = read_profile(path)
+        except FileNotFoundError:
+            self.set_status(f"Could not load {label}: {path} not found.",
+                            error=True)
+            return
+        except (OSError, ProfileError) as exc:
+            self.set_status(f"Could not load {label} from {path}: "
+                            f"{_reason(exc)}.", error=True)
+            return
+
+        for number, settings in channels.items():
+            fader = self.faders[number - 1]
+            animation = self.animations[number - 1]
+            animation.apply(settings)
+            fader.set_value(settings["value"], notify=False)
+            if animation.playing:
+                animation.advance(0)  # show the waveform's starting level now
+            self._show_value(number, fader.value)
+        # One USB transfer for all channels instead of one per channel.
+        self._send(lambda: self.device.send_multi_value(
+            1, [fader.value for fader in self.faders]))
+
+        message = f"Loaded {label} from {path}."
+        missing = [n for n in range(1, CHANNEL_COUNT + 1) if n not in channels]
+        if missing:
+            message += (" Not in the file, left as they were: channel "
+                        + ", ".join(map(str, missing)) + ".")
+        if ignored:
+            message += (f" Ignored, beyond channel {CHANNEL_COUNT}: channel "
+                        + ", ".join(map(str, ignored)) + ".")
+        self.set_status(message)
+
     def _send(self, send):
+        if self.device is None:
+            return  # no DMX connection: the window still works, nothing is sent
         try:
             send()
         except Exception as exc:
-            self.status.configure(text=f"Send failed: {exc}", fg=ERROR_TEXT)
+            self.set_status(f"Send failed: {exc}", error=True)
             if not self._send_error_shown:
                 print(f"Could not send DMX value: {exc}")
                 self._send_error_shown = True
@@ -395,25 +705,43 @@ def blackout(device):
         device.send_single_value(channel, 0)
 
 
-def main():
+def open_device():
+    """Open the uDMX interface and set its channels to zero. Returns
+    (device, None), or (None, reason) when it cannot be used; the program
+    then runs without DMX output."""
     device = pyudmx.uDMXDevice()
+    try:
+        if not device.open():
+            return None, "uDMX interface not found"
+        # Start from a known state: every channel at zero, like the faders.
+        blackout(device)
+        return device, None
+    except usb.core.NoBackendError:
+        return None, "no libusb library installed"
+    except Exception as exc:  # e.g. a USB driver that libusb cannot use
+        try:
+            device.close()
+        except Exception:
+            pass
+        return None, f"USB error: {exc}"
 
+
+def main():
     print("Looking for uDMX interface (USB VID:PID 16C0:05DC)...")
-    if not device.open():
-        print("Could not open the uDMX interface.")
+    device, problem = open_device()
+    connected = device is not None
+    if connected:
+        print(f"Connected. Controlling DMX channels 1-{CHANNEL_COUNT}.")
+    else:
+        print(f"Could not open the uDMX interface: {problem}.")
         print("Check that it is connected, that its Windows USB driver is")
         print("compatible with libusb, and that no other DMX program is using it.")
-        return
-
-    print(f"Connected. Controlling DMX channels 1-{CHANNEL_COUNT}.")
+        print("Running without DMX output.")
     print("Close the window or press Ctrl+C to stop.\n")
 
     try:
-        # Start from a known state: every channel at zero, like the faders.
-        blackout(device)
-
         root = tk.Tk()
-        DmxWindow(root, device)
+        DmxWindow(root, device, problem)
 
         # Ctrl+C in the terminal closes the window. Tk's main loop does not
         # give Python a chance to handle signals on its own, so wake it up
@@ -430,14 +758,15 @@ def main():
         pass
 
     finally:
-        print(f"\nStopping; setting channels 1-{CHANNEL_COUNT} to zero...")
-        try:
-            blackout(device)
-        except Exception as exc:
-            print(f"Could not send the blackout values: {exc}")
-        finally:
-            device.close()
-            print("uDMX interface closed.")
+        if connected:
+            print(f"\nStopping; setting channels 1-{CHANNEL_COUNT} to zero...")
+            try:
+                blackout(device)
+            except Exception as exc:
+                print(f"Could not send the blackout values: {exc}")
+            finally:
+                device.close()
+                print("uDMX interface closed.")
 
 
 if __name__ == "__main__":
