@@ -10,16 +10,13 @@ Uses the udmx-pyusb package for communication, maintained by dhocker at https://
 
 ## Status
 
-Still work in progress!
-
-Implemented:
 - Can adjust each channels values 0-255 with sliders in real time
 - Channels are labeled
 - Per-channel waveform animation (sine, cosine, square, sawtooth, noise) between a chosen range at a chosen speed
 - Profiles: save and load the settings of all channels, with ten quick slots on the number keys
 - Status line at the bottom of the window tells what was last done
 
-Tested only on Windows 11, not yet on Linux.
+Tested on Windows 11 and Linux.
 
 ## Install and usage
 
@@ -30,6 +27,8 @@ To run as-is:
 To build a distribution:
     pip install pyinstaller
     make_dist.bat or ./make_dist.sh
+
+To install the driver for Ayama uDMX adapter, or to allow access in Linux as normal user, this web page is helpful: https://www.illutzmination.de/udmxdriver.1.html
 
 Close the window (or press Ctrl+C in the terminal) to stop. Sets all channels to zero before closing the interface.
 
