@@ -39,6 +39,7 @@ PROFILE_FILETYPES = [("Simple DMX profiles", "*" + PROFILE_SUFFIX),
 PROFILE_FORMAT = "simpledmx-profile"  # marks a JSON file as one of ours
 PROFILE_VERSION = 1
 QUICK_SLOTS = "1234567890"  # number keys; slot N is the file quickslotN.json
+RECONNECT_DELAY_S = 1.0  # after a failed send, how often to try reopening the uDMX
 
 class Fader(tk.Canvas):
     """A horizontal fader drawn to look like a mixing console slider."""
@@ -440,6 +441,10 @@ class DmxWindow:
         self.root = root
         self.device = device
         self._send_error_shown = False
+        # Values last sent successfully to the device, or None when they are
+        # unknown (at start, after a failed send): the next tick sends them all.
+        self._sent_values = None
+        self._next_reconnect = 0.0  # perf_counter time of the next reopen try
 
         root.title("Simple DMX")
         root.configure(bg=BG)
@@ -551,15 +556,14 @@ class DmxWindow:
         elapsed = started - self._last_tick
         self._last_tick = started
 
-        changed = False
         for animation in self.animations:
             if animation.playing:
-                changed |= animation.advance(elapsed)
+                animation.advance(elapsed)
 
-        if changed:
-            # One USB transfer for all channels instead of one per channel.
-            self._send(lambda: self.device.send_multi_value(
-                1, [fader.value for fader in self.faders]))
+        # All sending happens here, at most once per tick, so dragging a
+        # fader (which can give hundreds of mouse events a second) does not
+        # flood the uDMX with USB transfers.
+        self._flush()
 
         spent_ms = int((time.perf_counter() - started) * 1000)
         self.root.after(max(1, ANIMATION_INTERVAL_MS - spent_ms), self._tick)
@@ -569,8 +573,8 @@ class DmxWindow:
             text=str(value), fg=TEXT if value else TEXT_DIM)
 
     def _on_change(self, channel, value):
+        # Only shown here; the next tick sends it (see _flush).
         self._show_value(channel, value)
-        self._send(lambda: self.device.send_single_value(channel, value))
 
     def set_status(self, text, error=False):
         """Show a message in the status line at the bottom of the window. The
@@ -674,9 +678,7 @@ class DmxWindow:
             if animation.playing:
                 animation.advance(0)  # show the waveform's starting level now
             self._show_value(number, fader.value)
-        # One USB transfer for all channels instead of one per channel.
-        self._send(lambda: self.device.send_multi_value(
-            1, [fader.value for fader in self.faders]))
+        self._flush()
 
         message = f"Loaded {label} from {path}."
         missing = [n for n in range(1, CHANNEL_COUNT + 1) if n not in channels]
@@ -688,21 +690,51 @@ class DmxWindow:
                         + ", ".join(map(str, ignored)) + ".")
         self.set_status(message)
 
-    def _send(self, send):
+    def _flush(self):
+        """Send the fader values to the device if they differ from the ones
+        last sent: one USB transfer for all channels."""
         if self.device is None:
             return  # no DMX connection: the window still works, nothing is sent
+        values = [fader.value for fader in self.faders]
+        if values == self._sent_values:
+            return
+        if self._sent_values is None and not self._reconnect_if_due():
+            return
         try:
-            send()
+            self.device.send_multi_value(1, values)
         except Exception as exc:
-            self.set_status(f"Send failed: {exc}", error=True)
+            self._sent_values = None  # resend everything once it works again
+            self._next_reconnect = time.perf_counter() + RECONNECT_DELAY_S
+            self.set_status(f"Send failed: {exc}. Reconnecting...", error=True)
             if not self._send_error_shown:
                 print(f"Could not send DMX value: {exc}")
                 self._send_error_shown = True
+            return
+        if self._sent_values is None and self._send_error_shown:
+            self.set_status("Sending to uDMX again.")
+            print("Sending to uDMX again.")
+            self._send_error_shown = False
+        self._sent_values = values
+
+    def _reconnect_if_due(self):
+        """After a failed send, release the USB device and find it again, at
+        most once per RECONNECT_DELAY_S. Returns True when a send may be
+        tried now."""
+        if not self._send_error_shown:
+            return True  # nothing has failed yet
+        now = time.perf_counter()
+        if now < self._next_reconnect:
+            return False
+        self._next_reconnect = now + RECONNECT_DELAY_S
+        try:
+            self.device.close()
+            return self.device.open()
+        except Exception:
+            return False
 
 
 def blackout(device):
-    for channel in range(1, CHANNEL_COUNT + 1):
-        device.send_single_value(channel, 0)
+    device.send_multi_value(1, [0] * CHANNEL_COUNT)
 
 
 def open_device():
